@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.16.0
+
+### Fixed
+- **Collection and collection-group repositories now hear the server
+  confirm the cache.** Their listeners called `snapshots()` without
+  `includeMetadataChanges`, and Firestore sends a snapshot whose documents
+  are unchanged only when asked for metadata changes. So when the server
+  found the local cache already right (the usual case on an app launch),
+  no event came, and `isFromCache` stayed `true` until some document
+  changed, which could be never. Code that waited for "read from the
+  server" before doing something (a backup, a destructive sync) waited
+  forever. The listeners now ask for metadata changes, as
+  `FirestoreDocRepository` already did, and `isFromCache` turns `false` as
+  soon as the server answers.
+
+### Changed
+- A snapshot whose documents carry the same data as before (the server
+  confirming the cache, a pending write's ack) updates `isFromCache`,
+  `isLoading` and `hasMore` but leaves the list and every `notifierFor`
+  notifier alone, so the extra metadata events cause no rebuilds. Document
+  data is compared deeply, nested maps and lists included.
+- New dependency: `collection` (for that deep comparison; it ships with the
+  Flutter SDK).
+
 ## 1.15.0
 
 ### Changed
