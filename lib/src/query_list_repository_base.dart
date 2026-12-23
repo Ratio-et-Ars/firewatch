@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
 import 'json_model.dart';
@@ -146,6 +147,19 @@ abstract class QueryListRepositoryBase<T extends JsonModel>
 
   /// Model cache for incremental snapshot processing, keyed by [keyOf].
   final Map<String, T> _modelCache = {};
+
+  /// The data each cached model was built from, keyed by [keyOf]: a
+  /// snapshot whose document data is unchanged (a metadata-only change,
+  /// such as the server confirming the cache or a pending write's ack)
+  /// rebuilds nothing.
+  final Map<String, Map<String, dynamic>> _dataCache = {};
+
+  static const _sameData = DeepCollectionEquality();
+
+  void _clearCaches() {
+    _modelCache.clear();
+    _dataCache.clear();
+  }
 
   /// Whether the repository is currently fetching data from Firestore.
   final ValueNotifier<bool> isLoading = ValueNotifier<bool>(true);
@@ -312,13 +326,13 @@ abstract class QueryListRepositoryBase<T extends JsonModel>
     isLoading.value = true;
 
     cancelSubAsync();
-    _modelCache.clear();
+    _clearCaches();
 
     try {
       final q = _queryWith(uid);
 
       if (_subscribe) {
-        sub = q.snapshots().listen(
+        sub = q.snapshots(includeMetadataChanges: true).listen(
           (snap) {
             if (ep != epoch) return;
             _handleSnap(snap);
@@ -356,7 +370,7 @@ abstract class QueryListRepositoryBase<T extends JsonModel>
       // Await cancel on sign-out so the native Firestore listener is fully
       // torn down before the auth token is invalidated.
       await cancelSub();
-      _modelCache.clear();
+      _clearCaches();
       // After the await, the repo may have been disposed by a registry.
       if (ep != epoch) return;
       if (clearExisting) value = const [];
@@ -369,7 +383,7 @@ abstract class QueryListRepositoryBase<T extends JsonModel>
 
     // On the hot path (auth/query change), fire-and-forget is fine.
     cancelSubAsync();
-    _modelCache.clear();
+    _clearCaches();
 
     if (clearExisting) {
       value = const [];
@@ -398,7 +412,7 @@ abstract class QueryListRepositoryBase<T extends JsonModel>
     }
 
     if (_subscribe) {
-      sub = q.snapshots().listen(
+      sub = q.snapshots(includeMetadataChanges: true).listen(
         (snap) {
           if (ep != epoch) return;
           _handleSnap(snap);
@@ -514,17 +528,26 @@ abstract class QueryListRepositoryBase<T extends JsonModel>
     _retryCount = 0; // successful snapshot → reset retry counter
     lastError.value = null; // fresh data supersedes any prior failure
     isFromCache.value = snap.metadata.isFromCache;
-    // Incremental: only re-parse changed documents, keyed by keyOf.
+
+    // Incremental: only re-parse documents whose data changed, keyed by
+    // keyOf. The listeners include metadata changes, so that [isFromCache]
+    // hears the server confirm the cache even when no document changed; a
+    // change whose data is the same as before is metadata only, and
+    // rebuilds nothing.
+    var changed = false;
     for (final change in snap.docChanges) {
       final doc = change.doc;
       final key = keyOf(doc);
       if (change.type == DocumentChangeType.removed) {
         _modelCache.remove(key);
+        _dataCache.remove(key);
+        changed = true;
       } else if (doc.data() != null) {
-        final data = Map<String, dynamic>.from(doc.data()!)
-          ..['id'] = doc.id
-          ..['parentId'] = parentIdOf(doc.reference);
+        final data = _dataOf(doc);
+        if (_modelCache.containsKey(key) && _sameData.equals(_dataCache[key], data)) continue;
+        _dataCache[key] = data;
         _modelCache[key] = _fromJson(data);
+        changed = true;
       }
     }
 
@@ -539,37 +562,49 @@ abstract class QueryListRepositoryBase<T extends JsonModel>
         list.add(model);
       } else {
         // Fallback: parse directly if not in cache.
-        final data = Map<String, dynamic>.from(doc.data())
-          ..['id'] = doc.id
-          ..['parentId'] = parentIdOf(doc.reference);
+        final data = _dataOf(doc);
         final m = _fromJson(data);
+        _dataCache[key] = data;
         _modelCache[key] = m;
         list.add(m);
+        changed = true;
       }
-      // Only update notifiers a caller actually requested via notifierFor.
-      // (We don't auto-create one per document — that would grow unboundedly
-      // and the map is what we hand back to detail views.)
-      _itemNotifiers[key]?.value = _modelCache[key];
     }
 
-    // Null out (but keep) notifiers for documents no longer in the snapshot.
-    // Keeping the instance means a detail view holding the reference resumes
-    // updating if the document re-enters the window. The map is bounded by the
-    // number of distinct keys callers requested, so this does not grow with
-    // the data set.
-    _itemNotifiers.forEach((key, notifier) {
-      if (!activeKeys.contains(key)) {
-        notifier.value = null;
+    // The same documents, in the same order, with the same data: leave the
+    // list and the per-item notifiers alone.
+    if (changed || list.length != value.length || !hasInitialized.value) {
+      for (final key in activeKeys) {
+        // Only update notifiers a caller actually requested via notifierFor.
+        // (We don't auto-create one per document — that would grow
+        // unboundedly and the map is what we hand back to detail views.)
+        _itemNotifiers[key]?.value = _modelCache[key];
       }
-    });
 
-    value = list;
+      // Null out (but keep) notifiers for documents no longer in the
+      // snapshot. Keeping the instance means a detail view holding the
+      // reference resumes updating if the document re-enters the window. The
+      // map is bounded by the number of distinct keys callers requested, so
+      // this does not grow with the data set.
+      _itemNotifiers.forEach((key, notifier) {
+        if (!activeKeys.contains(key)) {
+          notifier.value = null;
+        }
+      });
+
+      value = list;
+    }
     isLoading.value = false;
     hasInitialized.value = true;
     // Without pagination the live window doesn't apply, so there is never
     // "more" to load — the snapshot already holds the full result set.
     hasMore.value = _paginate && snap.docs.length >= _limit.value;
   }
+
+  Map<String, dynamic> _dataOf(DocumentSnapshot<Map<String, dynamic>> doc) =>
+      Map<String, dynamic>.from(doc.data()!)
+        ..['id'] = doc.id
+        ..['parentId'] = parentIdOf(doc.reference);
 
   // ── lifecycle ─────────────────────────────────────────────────────────────
 
